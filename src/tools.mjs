@@ -5,7 +5,24 @@ import { isBlockedRelativePath, resolveSafePath } from './sandbox.mjs';
 const MAX_READ_LINES = 400;
 const MAX_READ_BYTES = 32 * 1024;
 const MAX_SEARCH_FILE_BYTES = 512 * 1024;
-const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.next', 'coverage']);
+const SKIP_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'build',
+  '.next',
+  'coverage',
+  'target',
+  '.sbt',
+  '.metals',
+  '.bloop',
+  '.bsp',
+  '.cache',
+  'out',
+  '__pycache__',
+  '.venv',
+  '.pytest_cache',
+]);
 
 export const ACTOR_TOOL_DEFINITIONS = [
   {
@@ -118,6 +135,31 @@ export const ACTOR_TOOL_DEFINITIONS = [
           is_regex: { type: 'boolean', description: 'Treat query as RegExp when true' },
           case_sensitive: { type: 'boolean', description: 'Case-sensitive search when true' },
           max_results: { type: 'integer', description: 'Maximum results to return' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'symbols',
+      description:
+        'List class/trait/object/enum/def/function/interface declarations with line numbers in a file or directory. Use this before reading large files.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: {
+            type: 'string',
+            description: 'Relative file or directory path from workspace root (default ".")',
+          },
+          glob: {
+            type: 'string',
+            description: 'Optional glob filter when path is a directory, e.g. "**/*.scala"',
+          },
+          max_results: {
+            type: 'integer',
+            description: 'Maximum symbol lines to return (default 80, max 200)',
+          },
         },
       },
     },
@@ -608,6 +650,114 @@ function handleSearch(realRoot, args) {
   };
 }
 
+const SYMBOL_DECL_RE =
+  /^\s*(?:(?:export\s+|default\s+|public\s+|private(?:\[[^\]]+\])?\s+|protected(?:\[[^\]]+\])?\s+|internal\s+|final\s+|sealed\s+|abstract\s+|open\s+|implicit\s+|inline\s+|override\s+|lazy\s+|static\s+|async\s+|case\s+)*)(?:class|trait|object|enum|opaque\s+type|type|def|function|interface|struct|func|impl|fn)\b/;
+
+function collectSymbolsFromFile(absPath, relPath, results, maxResults) {
+  let stat;
+  try {
+    stat = fs.statSync(absPath);
+  } catch {
+    return false;
+  }
+  if (!stat.isFile() || stat.size > MAX_SEARCH_FILE_BYTES) return false;
+  let buf;
+  try {
+    buf = fs.readFileSync(absPath);
+  } catch {
+    return false;
+  }
+  if (isBinaryBuffer(buf)) return false;
+
+  const lines = buf.toString('utf8').split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    if (SYMBOL_DECL_RE.test(lines[i])) {
+      results.push(`${relPath}:${i + 1}: ${lines[i].trim().slice(0, 180)}`);
+      if (results.length >= maxResults) return true;
+    }
+  }
+  return false;
+}
+
+function handleSymbols(realRoot, args) {
+  const pathArg = typeof args?.path === 'string' && args.path.trim() !== '' ? args.path : '.';
+  const resolved = resolveSafePath(realRoot, pathArg);
+  if (!resolved.ok) return { ok: false, error: resolved.error };
+
+  const stat = fs.statSync(resolved.absPath);
+  const maxResults = Number.isInteger(args?.max_results)
+    ? Math.max(1, Math.min(200, args.max_results))
+    : 80;
+  const globRe =
+    typeof args?.glob === 'string' && args.glob.trim() !== ''
+      ? globToRegExp(args.glob.trim())
+      : null;
+
+  const results = [];
+  let truncated = false;
+
+  if (stat.isFile()) {
+    truncated = collectSymbolsFromFile(resolved.absPath, resolved.relPath, results, maxResults);
+  } else if (stat.isDirectory()) {
+    function walk(absDir) {
+      if (truncated) return;
+      let entries;
+      try {
+        entries = fs.readdirSync(absDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (truncated) break;
+        if (SKIP_DIRS.has(entry.name)) continue;
+        const absChild = path.join(absDir, entry.name);
+        const relFromRoot = path.relative(realRoot, absChild);
+        if (isBlockedRelativePath(relFromRoot)) continue;
+        let realChild;
+        try {
+          realChild = fs.realpathSync(absChild);
+        } catch {
+          continue;
+        }
+        if (realChild !== realRoot && !realChild.startsWith(realRoot + path.sep)) continue;
+        const relReal = path.relative(realRoot, realChild);
+        if (isBlockedRelativePath(relReal)) continue;
+
+        let childStat;
+        try {
+          childStat = fs.statSync(realChild);
+        } catch {
+          continue;
+        }
+        if (childStat.isDirectory()) {
+          if (entry.isSymbolicLink()) continue;
+          walk(absChild);
+          continue;
+        }
+        if (!childStat.isFile()) continue;
+        const posixRel = relFromRoot.replace(/\\/g, '/');
+        if (globRe && !globRe.test(posixRel)) continue;
+        if (collectSymbolsFromFile(realChild, posixRel, results, maxResults)) {
+          truncated = true;
+          break;
+        }
+      }
+    }
+    walk(resolved.absPath);
+  } else {
+    return { ok: false, error: `Unsupported path type: ${resolved.relPath}` };
+  }
+
+  return {
+    ok: true,
+    path: resolved.relPath,
+    count: results.length,
+    truncated,
+    results,
+  };
+}
+
 /**
  * Preloads safe context files into a compact prompt block for Turn 1.
  */
@@ -658,6 +808,8 @@ export function executeLocalTool(realRoot, name, args, touchedFilesSet, options 
       return handleMultiEdit(realRoot, args, touchedFilesSet, onBeforeWrite);
     case 'search':
       return handleSearch(realRoot, args);
+    case 'symbols':
+      return handleSymbols(realRoot, args);
     default:
       return { ok: false, error: `Unknown local tool: ${name}` };
   }

@@ -171,7 +171,15 @@ export function resolveRuntimeConfig({
     fileCfg.readSpinNudgeSteps,
     staticConfig.readSpinNudgeSteps,
     process.env.ACTOR_READ_SPIN_NUDGE_STEPS,
-    8,
+    6,
+  );
+
+  const readSpinEscalateNudges = pickFiniteNumber(
+    profileCfg.readSpinEscalateNudges,
+    fileCfg.readSpinEscalateNudges,
+    staticConfig.readSpinEscalateNudges,
+    process.env.ACTOR_READ_SPIN_ESCALATE_NUDGES,
+    2,
   );
 
   const pricing = profileCfg.pricing ?? fileCfg.pricing ?? staticConfig.pricing ?? null;
@@ -195,6 +203,7 @@ export function resolveRuntimeConfig({
     defaultMaxSteps,
     pruneThresholdChars,
     readSpinNudgeSteps,
+    readSpinEscalateNudges,
     pricing,
     extraBody: Object.keys(extraBody).length > 0 ? extraBody : null,
     profile: activeProfileName,

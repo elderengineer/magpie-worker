@@ -8,7 +8,7 @@ export class ActorHttpError extends Error {
 }
 
 const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
-const FALLBACK_ELIGIBLE_STATUSES = new Set([429, 503]);
+const FALLBACK_ELIGIBLE_STATUSES = new Set([429, 502, 503, 504]);
 
 function sleep(ms, signal) {
   return new Promise((resolve, reject) => {
@@ -463,15 +463,16 @@ export async function callChatCompletion({
       });
     } catch (err) {
       lastErr = err;
-      if (
-        err.code === 'CANCELLED' ||
-        err.code === 'STALLED_API' ||
-        err.code === 'INVALID_RESPONSE'
-      ) {
+      if (err.code === 'CANCELLED' || err.code === 'INVALID_RESPONSE') {
         throw err;
       }
-      const isRetryable = err.status !== null && RETRYABLE_STATUSES.has(err.status);
-      if (!isRetryable || attempt === attempts - 1) {
+      const isTransientStallOrNetwork =
+        err.code === 'STALLED_API' || (err.code === 'HTTP_ERROR' && err.status === null);
+      const isRetryableStatus = err.status !== null && RETRYABLE_STATUSES.has(err.status);
+      const maxAllowedAttempt = isTransientStallOrNetwork
+        ? Math.min(1, attempts - 1)
+        : attempts - 1;
+      if ((!isRetryableStatus && !isTransientStallOrNetwork) || attempt >= maxAllowedAttempt) {
         break;
       }
       const jitter = Math.floor(Math.random() * 150);
@@ -482,12 +483,12 @@ export async function callChatCompletion({
     }
   }
 
-  if (
-    fallbackModel &&
-    fallbackModel !== model &&
-    lastErr?.status !== null &&
-    FALLBACK_ELIGIBLE_STATUSES.has(lastErr.status)
-  ) {
+  const fallbackEligible =
+    lastErr?.code === 'STALLED_API' ||
+    (lastErr?.code === 'HTTP_ERROR' && lastErr?.status === null) ||
+    (lastErr?.status !== null && FALLBACK_ELIGIBLE_STATUSES.has(lastErr.status));
+
+  if (fallbackModel && fallbackModel !== model && fallbackEligible) {
     return singleAttempt({
       url,
       apiKey,

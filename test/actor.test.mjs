@@ -2015,3 +2015,260 @@ describe('Stdio MCP server E2E', () => {
     }
   });
 });
+
+describe('actor reliability upgrades', () => {
+  it('23. symbols extracts Scala/TS/Go declarations and search skips target/ and .sbt/', () => {
+    const ws = makeTempDir('oa-sym23-');
+    try {
+      fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+      fs.mkdirSync(path.join(ws, 'target', 'scala-3'), { recursive: true });
+      fs.mkdirSync(path.join(ws, '.sbt'), { recursive: true });
+      fs.writeFileSync(
+        path.join(ws, 'src', 'Example.scala'),
+        'package demo\nopaque type Sats = Long\nfinal class Foo(x: Int) {\n  def bar(y: String): Unit = ()\n}\n',
+        'utf8',
+      );
+      fs.writeFileSync(path.join(ws, 'target', 'scala-3', 'Generated.scala'), 'class SkipMe\n', 'utf8');
+      fs.writeFileSync(path.join(ws, '.sbt', 'cached.scala'), 'class SkipSbt\n', 'utf8');
+
+      const symRes = executeLocalTool(ws, 'symbols', { path: 'src/Example.scala' }, new Set());
+      assert.equal(symRes.ok, true);
+      assert.equal(symRes.count, 3);
+      assert.ok(symRes.results.some((r) => r.includes('src/Example.scala:2: opaque type Sats = Long')));
+      assert.ok(symRes.results.some((r) => r.includes('src/Example.scala:3: final class Foo')));
+      assert.ok(symRes.results.some((r) => r.includes('src/Example.scala:4: def bar')));
+
+      const searchRes = executeLocalTool(ws, 'search', { query: 'Skip' }, new Set());
+      assert.equal(searchRes.ok, true);
+      assert.equal(searchRes.count, 0);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('24. disjoint read slices are preserved while overlapping and post-edit reads are pruned', async () => {
+    const ws = makeTempDir('oa-prune24-');
+    const stateDir = makeTempDir('oa-prune24-st-');
+    const lines = Array.from({ length: 60 }, (_, i) => `line ${i + 1} ${'x'.repeat(20)}`).join('\n');
+    fs.writeFileSync(path.join(ws, 'big.txt'), `${lines}\n`, 'utf8');
+
+    let step = 0;
+    let sawLine1PreservedAfterDisjointRead = false;
+    const mock = await startMockServer(async (_req, res, body) => {
+      step += 1;
+      if (step === 1) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'r1',
+                      type: 'function',
+                      function: {
+                        name: 'read',
+                        arguments: JSON.stringify({ path: 'big.txt', start_line: 1, end_line: 20 }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (step === 2) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'r2',
+                      type: 'function',
+                      function: {
+                        name: 'read',
+                        arguments: JSON.stringify({ path: 'big.txt', start_line: 21, end_line: 40 }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (step === 3) {
+        const toolMsgs = body.messages.filter((m) => m.role === 'tool');
+        sawLine1PreservedAfterDisjointRead = toolMsgs.some(
+          (m) => m.tool_call_id === 'r1' && !m.content.includes('"pruned":true'),
+        );
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'e1',
+                      type: 'function',
+                      function: {
+                        name: 'edit',
+                        arguments: JSON.stringify({
+                          path: 'big.txt',
+                          old_text: 'line 1 ',
+                          new_text: 'LINE 1 ',
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'done' } }] }));
+    });
+
+    const mgr = createActorManager({
+      stateDir,
+      baseUrl: mock.baseUrl,
+      apiKey: 'k',
+      defaultModel: 'm-primary',
+      pruneThresholdChars: 1,
+    });
+    try {
+      const started = mgr.start({ prompt: 'Read slices then edit', cwd: ws });
+      const snap = await mgr.wait({ session_id: started.session_id, timeout_seconds: 5 });
+      assert.equal(snap.status, 'done');
+      assert.equal(sawLine1PreservedAfterDisjointRead, true);
+      assert.equal(snap.pruned_reads_count, 2);
+    } finally {
+      await mock.close();
+      fs.rmSync(ws, { recursive: true, force: true });
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it('25. STALLED_API retries once and fails over to fallbackModel when primary keeps stalling', async () => {
+    const ws = makeTempDir('oa-stall25-');
+    const stateDir = makeTempDir('oa-stall25-st-');
+    const seenModels = [];
+    const mock = await startMockServer(async (_req, res, body) => {
+      seenModels.push(body.model);
+      if (body.model === 'primary-hangs') {
+        // Never send headers -> triggers idleTimeoutMs (STALLED_API)
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          model: 'fallback-ok',
+          choices: [{ message: { role: 'assistant', content: 'Recovered via fallback.' } }],
+        }),
+      );
+    });
+
+    const mgr = createActorManager({
+      stateDir,
+      baseUrl: mock.baseUrl,
+      apiKey: 'k',
+      defaultModel: 'primary-hangs',
+      fallbackModel: 'fallback-ok',
+      idleTimeoutMs: 100,
+      totalTimeoutMs: 250,
+      maxRetries: 2,
+      backoffBaseMs: 20,
+    });
+    try {
+      const started = mgr.start({ prompt: 'Ping', cwd: ws });
+      const snap = await mgr.wait({ session_id: started.session_id, timeout_seconds: 5 });
+      assert.equal(snap.status, 'done');
+      assert.equal(snap.used_model, 'fallback-ok');
+      assert.deepEqual(seenModels, ['primary-hangs', 'primary-hangs', 'fallback-ok']);
+    } finally {
+      await mock.close();
+      fs.rmSync(ws, { recursive: true, force: true });
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it('26. readSpinEscalateNudges escalates to fallbackModel or pauses with needs_input and resumes on reply', async () => {
+    const ws = makeTempDir('oa-spin26-');
+    const stateDir = makeTempDir('oa-spin26-st-');
+    fs.writeFileSync(path.join(ws, 'a.txt'), 'hello\n', 'utf8');
+    let n = 0;
+    const mock = await startMockServer(async (_req, res, body) => {
+      n += 1;
+      if (n <= 4) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: `r_${n}`,
+                      type: 'function',
+                      function: {
+                        name: 'read',
+                        arguments: JSON.stringify({ path: 'a.txt', start_line: n, end_line: n }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      assert.ok(body.messages.some((m) => m.role === 'user' && m.content.includes('Narrowed to a.txt')));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'Resumed!' } }] }));
+    });
+
+    const mgr = createActorManager({
+      stateDir,
+      baseUrl: mock.baseUrl,
+      apiKey: 'k',
+      defaultModel: 'cheap-only',
+      readSpinNudgeSteps: 2,
+      readSpinEscalateNudges: 2,
+    });
+    try {
+      const started = mgr.start({ prompt: 'Do work', cwd: ws });
+      const snap1 = await mgr.wait({ session_id: started.session_id, timeout_seconds: 5 });
+      assert.equal(snap1.status, 'needs_input');
+      assert.equal(snap1.read_spin_nudges_sent, 2);
+
+      mgr.reply({ session_id: started.session_id, message: 'Narrowed to a.txt' });
+      const snap2 = await mgr.wait({ session_id: started.session_id, timeout_seconds: 5 });
+      assert.equal(snap2.status, 'done');
+      assert.equal(snap2.final_summary, 'Resumed!');
+    } finally {
+      await mock.close();
+      fs.rmSync(ws, { recursive: true, force: true });
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+});

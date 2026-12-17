@@ -22,17 +22,19 @@ Tools:
 - edit: exact search-and-replace inside existing files
 - multi_edit: apply multiple exact edits to one file atomically (prefer over repeated edit calls)
 - search: grep text/regex or list workspace files
+- symbols: list class/trait/object/enum/def/function/interface declarations with line numbers
 - ask_orchestrator: pause and ask the orchestrator a question
 - run_verify (only when available): run the orchestrator-configured verification command
 
 Rules:
 1. You have NO arbitrary shell or bash tool. Never claim you ran commands unless run_verify is available and you ran it.
-2. Always read relevant files before editing (unless preloaded). Prefer edit/multi_edit over write for existing files.
-3. Plan all edits to a file first and apply them in ONE multi_edit call instead of sequential edit turns.
-4. Do NOT re-read a file right after a successful edit/multi_edit unless verification fails or line context is uncertain.
-5. Never guess when requirements are ambiguous, an expected file/symbol is missing, or you need an external command — call ask_orchestrator immediately.
-6. When run_verify is available, run it once after edits land instead of re-reading files to guess correctness.
-7. Remove dead branches and unused variables before finishing, and stop promptly with a concise summary listing changed files and verification status.`;
+2. On large files (>300 lines), call symbols first to locate exact declarations and line numbers before targeted read.
+3. Always read relevant files before editing (unless preloaded). Prefer edit/multi_edit over write for existing files.
+4. Plan all edits to a file first and apply them in ONE multi_edit call instead of sequential edit turns.
+5. Do NOT re-read a file right after a successful edit/multi_edit unless verification fails or line context is uncertain.
+6. Never guess when requirements are ambiguous, an expected file/symbol is missing, or you need an external command — call ask_orchestrator immediately.
+7. When run_verify is available, run it once after edits land instead of re-reading files to guess correctness.
+8. Remove dead branches and unused variables before finishing, and stop promptly with a concise summary listing changed files and verification status.`;
 
 const MAX_RECENT_EVENTS = 15;
 const LIVELOCK_WINDOW = 8;
@@ -217,7 +219,21 @@ export function createActorManager(config = {}) {
     }
   }
 
-  function pruneSupersededReads(session, relPath, thresholdChars = 80000) {
+  function rangesOverlapEnough(oldStart, oldEnd, newRange) {
+    if (!newRange) return true;
+    if (!Number.isInteger(oldStart) || !Number.isInteger(oldEnd) || oldEnd < oldStart) {
+      return false;
+    }
+    if (newRange.startLine <= oldStart && newRange.endLine >= oldEnd) {
+      return true;
+    }
+    const overlap = Math.min(oldEnd, newRange.endLine) - Math.max(oldStart, newRange.startLine) + 1;
+    if (overlap <= 0) return false;
+    const oldSpan = oldEnd - oldStart + 1;
+    return overlap * 2 >= oldSpan;
+  }
+
+  function pruneSupersededReads(session, relPath, thresholdChars = 80000, newRange = null) {
     if (!relPath) return;
     if (thresholdChars > 0) {
       let totalChars = 0;
@@ -240,7 +256,8 @@ export function createActorManager(config = {}) {
         parsed?.ok === true &&
         parsed?.path === relPath &&
         typeof parsed?.content === 'string' &&
-        parsed?.pruned !== true
+        parsed?.pruned !== true &&
+        rangesOverlapEnough(parsed?.start_line, parsed?.end_line, newRange)
       ) {
         msg.content = JSON.stringify({
           ok: true,
@@ -523,10 +540,17 @@ export function createActorManager(config = {}) {
               call.name === 'edit' ||
               call.name === 'multi_edit')
           ) {
+            const readRange =
+              call.name === 'read' &&
+              Number.isInteger(toolResult.start_line) &&
+              Number.isInteger(toolResult.end_line)
+                ? { startLine: toolResult.start_line, endLine: toolResult.end_line }
+                : null;
             pruneSupersededReads(
               session,
               toolResult.path,
               session.runtime_snapshot?.pruneThresholdChars ?? runtime.pruneThresholdChars ?? 80000,
+              readRange,
             );
           }
           pushEvent(session, {
@@ -560,19 +584,15 @@ export function createActorManager(config = {}) {
 
         const isReadOnlyStep =
           parsedCalls.length > 0 &&
-          parsedCalls.every((c) => c.name === 'read' || c.name === 'search');
+          parsedCalls.every((c) => c.name === 'read' || c.name === 'search' || c.name === 'symbols');
         if (isReadOnlyStep) {
           session.consecutive_readonly_steps = (session.consecutive_readonly_steps || 0) + 1;
         } else {
           session.consecutive_readonly_steps = 0;
         }
         const nudgeThreshold =
-          session.runtime_snapshot?.readSpinNudgeSteps ?? runtime.readSpinNudgeSteps ?? 8;
+          session.runtime_snapshot?.readSpinNudgeSteps ?? runtime.readSpinNudgeSteps ?? 6;
         if (nudgeThreshold > 0 && session.consecutive_readonly_steps >= nudgeThreshold) {
-          session.messages.push({
-            role: 'user',
-            content: `[orchestrator nudge] You have spent ${session.consecutive_readonly_steps} consecutive steps reading/searching without making edits. Start implementing your changes now using write/edit/multi_edit, or call ask_orchestrator if something is unclear or missing.`,
-          });
           session.read_spin_nudges_sent = (session.read_spin_nudges_sent || 0) + 1;
           pushEvent(session, {
             type: 'read_spin_nudge',
@@ -580,6 +600,56 @@ export function createActorManager(config = {}) {
             consecutive_readonly_steps: session.consecutive_readonly_steps,
           });
           session.consecutive_readonly_steps = 0;
+
+          const escalateAfter =
+            session.runtime_snapshot?.readSpinEscalateNudges ?? runtime.readSpinEscalateNudges ?? 2;
+          if (
+            escalateAfter > 0 &&
+            session.touched_files.length === 0 &&
+            session.read_spin_nudges_sent >= escalateAfter
+          ) {
+            const fallback = session.runtime_snapshot?.fallbackModel ?? runtime.fallbackModel;
+            if (fallback && fallback !== session.model && !session.escalated_for_read_spin) {
+              const prevModel = session.model;
+              session.model = fallback;
+              session.model_explicit = true;
+              session.escalated_for_read_spin = true;
+              pushEvent(session, {
+                type: 'read_spin_escalate',
+                step: session.step_count,
+                from: prevModel,
+                to: fallback,
+              });
+              session.messages.push({
+                role: 'user',
+                content:
+                  '[orchestrator escalation] Previous turns spent too many steps reading without editing. Apply the requested edits now via write/edit/multi_edit, or call ask_orchestrator immediately if blocked.',
+              });
+            } else {
+              session.pending_tool_call_id = null;
+              session.pending_question = {
+                question:
+                  'Actor spent multiple read-only rounds without editing any file. Please narrow target files/signatures or clarify the task.',
+              };
+              session.status = 'needs_input';
+              session.current_phase = 'idle';
+              session.touched_files = [...touchedSet];
+              pushEvent(session, {
+                type: 'needs_input',
+                step: session.step_count,
+                detail: 'read_spin_escalation_pause',
+              });
+              recordLedger(session, 'needs_input');
+              persistSession(session);
+              notifyWaiters(session);
+              return;
+            }
+          } else {
+            session.messages.push({
+              role: 'user',
+              content: `[orchestrator nudge] You have spent ${nudgeThreshold} consecutive steps reading/searching without making edits. Start implementing your changes now using write/edit/multi_edit, or call ask_orchestrator if something is unclear or missing.`,
+            });
+          }
         }
 
         persistSession(session);
@@ -678,6 +748,7 @@ export function createActorManager(config = {}) {
         backoffBaseMs: runtime.backoffBaseMs,
         pruneThresholdChars: runtime.pruneThresholdChars,
         readSpinNudgeSteps: runtime.readSpinNudgeSteps,
+        readSpinEscalateNudges: runtime.readSpinEscalateNudges,
         extraBody: runtime.extraBody,
       },
       step_count: 0,
@@ -778,6 +849,7 @@ export function createActorManager(config = {}) {
       backoffBaseMs: runtime.backoffBaseMs,
       pruneThresholdChars: runtime.pruneThresholdChars,
       readSpinNudgeSteps: runtime.readSpinNudgeSteps,
+      readSpinEscalateNudges: runtime.readSpinEscalateNudges,
       extraBody: runtime.extraBody,
     };
 
@@ -798,11 +870,13 @@ export function createActorManager(config = {}) {
       session.pending_tool_call_id = null;
       session.pending_question = null;
     } else {
+      session.pending_question = null;
       session.messages.push({ role: 'user', content: message });
     }
 
     session.round_step_count = 0;
     session.consecutive_readonly_steps = 0;
+    session.read_spin_nudges_sent = 0;
     session.round_started_at = Date.now();
     session.round_max_steps =
       Number.isInteger(max_steps) && max_steps > 0 ? max_steps : runtime.defaultMaxSteps;

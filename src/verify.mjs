@@ -91,19 +91,51 @@ export async function runSandboxedVerify({
   args.push('--', '/bin/sh', '-c', command);
 
   const startedAt = Date.now();
+  const verifyEnv = {
+    PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+    HOME: '/tmp',
+    TMPDIR: '/tmp',
+    NODE_ENV: 'test',
+    CI: 'true',
+  };
+  const corepackHome = process.env.COREPACK_HOME || path.join(home, '.cache', 'node', 'corepack');
+  if (fs.existsSync(corepackHome)) {
+    verifyEnv.COREPACK_HOME = corepackHome;
+    verifyEnv.COREPACK_ENABLE_NETWORK = '0';
+  }
+  const coursierCache = process.env.COURSIER_CACHE || path.join(home, '.cache', 'coursier', 'v1');
+  if (fs.existsSync(coursierCache)) {
+    verifyEnv.COURSIER_CACHE = coursierCache;
+  }
+  const ivyHome = process.env.SBT_IVY_HOME || process.env.IVY_HOME || path.join(home, '.ivy2');
+  if (fs.existsSync(ivyHome)) {
+    verifyEnv.SBT_IVY_HOME = ivyHome;
+    verifyEnv.IVY_HOME = ivyHome;
+  }
+  const cargoHome = process.env.CARGO_HOME || path.join(home, '.cargo');
+  if (fs.existsSync(cargoHome)) {
+    verifyEnv.CARGO_HOME = cargoHome;
+  }
+  const goPath = process.env.GOPATH || path.join(home, 'go');
+  if (fs.existsSync(goPath)) {
+    verifyEnv.GOPATH = goPath;
+    const goModCache = process.env.GOMODCACHE || path.join(goPath, 'pkg', 'mod');
+    if (fs.existsSync(goModCache)) {
+      verifyEnv.GOMODCACHE = goModCache;
+    }
+  }
+  const javaHome = process.env.JAVA_HOME || '/usr/lib/jvm/java-21-openjdk-amd64';
+  if (fs.existsSync(javaHome)) {
+    verifyEnv.JAVA_HOME = javaHome;
+  }
+
   return new Promise((resolve) => {
     let child;
     try {
       child = spawn(BWRAP_BIN, args, {
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: true,
-        env: {
-          PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
-          HOME: '/tmp',
-          TMPDIR: '/tmp',
-          NODE_ENV: 'test',
-          CI: 'true',
-        },
+        env: verifyEnv,
       });
     } catch (err) {
       resolve({
